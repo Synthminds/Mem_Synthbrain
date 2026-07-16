@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "sources": [
+    {
+      "id": "fieldy",
+      "type": "fieldy",
+      "mode": "live",
+      "cadence": "daily",
+      "collection": "Reference/Fieldy",
+      "params": {
+        "skip_brief": false,
+        "min_chars": 0
+      }
+    }
+  ]
+}

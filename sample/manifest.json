@@ -1,0 +1,31 @@
+{
+  "version": 1,
+  "status": "approved",
+  "subtrees": [
+    {
+      "path": "Prompts",
+      "md": 2,
+      "disposition": "migrate",
+      "target": "Reference/Prompts",
+      "pilot": true
+    },
+    {
+      "path": "research",
+      "md": 4,
+      "disposition": "migrate",
+      "target": "Reference/AI"
+    },
+    {
+      "path": "projects",
+      "md": 4,
+      "disposition": "migrate",
+      "target": "Projects/Demo"
+    },
+    {
+      "path": "notes",
+      "md": 3,
+      "disposition": "migrate",
+      "target": "Reference/Notes"
+    }
+  ]
+}

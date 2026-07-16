@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+
+# Generated artifacts (regenerable; may embed real note titles — never commit)
+/*.json
+!sample/manifest.json
+!sources.json
+/*.html
+!public/index.html
+/site/
+/.synthbrain-cursors/
+/.mem-replay-ledger.json
+/.fieldy-cursor.json
+mem-ops*.json

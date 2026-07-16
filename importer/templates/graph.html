@@ -1,0 +1,185 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>SynthBrain — 3D Knowledge Graph</title>
+<style>
+  :root { color-scheme: dark; }
+  html, body { margin: 0; height: 100%; background: #06080f; color: #e7ecf5;
+    font: 13px/1.5 ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif; }
+  #graph { position: fixed; inset: 0; }
+  .panel { position: fixed; z-index: 10; background: rgba(12,16,28,.82);
+    backdrop-filter: blur(8px); border: 1px solid rgba(120,140,200,.18);
+    border-radius: 12px; padding: 12px 14px; }
+  #hud { top: 14px; left: 14px; max-width: 280px; }
+  #hud h1 { margin: 0 0 6px; font-size: 14px; letter-spacing: .02em; }
+  #hud .muted { color: #8b98b5; }
+  #hud input { width: 100%; box-sizing: border-box; margin-top: 8px; padding: 6px 8px;
+    background: #0b1020; border: 1px solid rgba(120,140,200,.25); border-radius: 8px;
+    color: #e7ecf5; }
+  #legend { bottom: 14px; left: 14px; max-height: 42vh; overflow:auto; max-width: 240px; }
+  #legend .row { display: flex; align-items: center; gap: 8px; padding: 2px 0; cursor: pointer; }
+  #legend .row.off { opacity: .35; }
+  #legend .dot { width: 11px; height: 11px; border-radius: 50%; flex: none; }
+  #detail { top: 14px; right: 14px; max-width: 300px; display: none; }
+  #detail h2 { margin: 0 0 4px; font-size: 13px; }
+  #detail .tags { color: #9fb0d6; word-break: break-word; }
+  #detail .path { color: #6b7896; font-size: 11px; word-break: break-all; margin-top: 6px; }
+  a { color: #7aa2ff; }
+</style>
+</head>
+<body>
+<div id="graph"></div>
+
+<div id="hud" class="panel">
+  <h1>🧠 SynthBrain — 3D Knowledge Graph</h1>
+  <div class="muted" id="stats">loading…</div>
+  <div class="muted" id="basis"></div>
+  <input id="search" placeholder="Search note titles… (Enter to focus)" autocomplete="off" />
+</div>
+
+<div id="legend" class="panel"></div>
+
+<div id="detail" class="panel">
+  <h2 id="d-title"></h2>
+  <div class="muted" id="d-cat"></div>
+  <div class="muted" id="d-meta"></div>
+  <div class="muted" id="d-conn"></div>
+  <div id="d-neighbors"></div>
+  <div class="tags" id="d-tags"></div>
+  <div class="path" id="d-path"></div>
+  <a id="d-mem" href="#" target="_blank" rel="noopener" style="display:none;
+     margin-top:8px; display:inline-block">Open in Mem →</a>
+</div>
+
+<!-- Graph data is injected at build time by importer/graph.py -->
+<script id="graph-data" type="application/json">__GRAPH_DATA__</script>
+<script src="https://unpkg.com/three@0.160.0/build/three.min.js"></script>
+<script src="https://unpkg.com/3d-force-graph@1.73.0/dist/3d-force-graph.min.js"></script>
+<script>
+(function () {
+  const data = JSON.parse(document.getElementById("graph-data").textContent);
+  const nodes = data.nodes, links = data.links, meta = data.meta;
+
+  // A node's category IS its Mem collection (falls back to the top folder for
+  // any note that isn't headed to a collection). This is the naming the graph
+  // is organised by, so it lines up with what you see in the Mem app.
+  const catOf = n => n.collection || n.group || "(uncategorised)";
+  const titleOf = {}; nodes.forEach(n => titleOf[n.id] = n.title);
+
+  // Connectivity: degree + adjacency, built from the RAW link ids before the
+  // force layout rewrites source/target into node objects.
+  const degree = {}, adj = {};
+  links.forEach(l => {
+    const s = (l.source && l.source.id) || l.source;
+    const t = (l.target && l.target.id) || l.target;
+    degree[s] = (degree[s] || 0) + 1; degree[t] = (degree[t] || 0) + 1;
+    (adj[s] = adj[s] || []).push({ id: t, value: l.value });
+    (adj[t] = adj[t] || []).push({ id: s, value: l.value });
+  });
+  let maxDeg = 1; nodes.forEach(n => { maxDeg = Math.max(maxDeg, degree[n.id] || 0); });
+
+  document.getElementById("stats").textContent =
+    `${meta.node_count} notes · ${meta.link_count} similarity arcs`;
+  const cats = [...new Set(nodes.map(catOf))].sort();
+  document.getElementById("basis").textContent =
+    `${cats.length} Mem categories · edges: ${meta.edge_basis} · top-${meta.k}`
+    + (meta.redacted ? " · redacted" : "");
+
+  // Stable color per Mem category.
+  const PALETTE = ["#7aa2ff","#ff8fb1","#6ee7b7","#fbbf24","#c084fc","#38bdf8",
+                   "#fb7185","#a3e635","#f472b6","#22d3ee","#facc15","#94a3b8"];
+  const colorOf = {}; cats.forEach((c,i) => colorOf[c] = PALETTE[i % PALETTE.length]);
+  const hidden = new Set();
+  const memTpl = meta.mem_url_template || "";
+
+  const elem = document.getElementById("graph");
+  const Graph = ForceGraph3D()(elem)
+    .graphData({ nodes, links })
+    .backgroundColor("#06080f")
+    .nodeId("id")
+    .nodeLabel(n => `<b>${n.title}</b><br><span style="color:#9fb0d6">${catOf(n)}`
+                    + ` · ${degree[n.id] || 0} links</span>`)
+    .nodeVal(n => 1 + Math.min(8, Math.sqrt((n.chars || 0) / 400)))
+    .nodeColor(n => hidden.has(catOf(n)) ? "rgba(80,90,110,.12)" : colorOf[catOf(n)])
+    .nodeOpacity(0.92)
+    .linkColor(l => {
+      const t = Math.min(1, (l.value || 0) / 0.4);   // stronger arcs → brighter/whiter
+      return `rgb(${Math.round(150 + 70 * t)},${Math.round(185 + 50 * t)},255)`;
+    })
+    .linkOpacity(0.55)
+    .linkWidth(l => 0.6 + (l.value || 0) * 4)
+    .linkDirectionalParticles(0)
+    .warmupTicks(40)
+    .cooldownTicks(120)
+    .onNodeClick(focusNode);
+
+  Graph.d3Force("charge").strength(-26);
+
+  function focusNode(n) {
+    const d = document.getElementById("detail");
+    d.style.display = "block";
+    document.getElementById("d-title").textContent = n.title;
+    document.getElementById("d-cat").innerHTML =
+      `<span class="dot" style="display:inline-block;width:9px;height:9px;`
+      + `border-radius:50%;background:${colorOf[catOf(n)]}"></span> `
+      + `<b>${catOf(n)}</b>`;
+    const deg = degree[n.id] || 0;
+    document.getElementById("d-meta").textContent =
+      `${n.disposition} · ${n.chars} chars`;
+    document.getElementById("d-conn").textContent =
+      `Connectivity: ${deg} link${deg === 1 ? "" : "s"}`
+      + (deg === maxDeg && deg > 0 ? "  (most-connected)" : "");
+    // Top neighbours by similarity.
+    const nb = (adj[n.id] || []).slice().sort((a, b) => b.value - a.value).slice(0, 5);
+    document.getElementById("d-neighbors").innerHTML = nb.length
+      ? "<div style='margin:4px 0;color:#8b98b5'>Closest notes:</div>"
+        + nb.map(x => `<div style="color:#c7d2ec">· ${titleOf[x.id] || x.id}`
+                      + ` <span style="color:#6b7896">(${x.value.toFixed(2)})</span></div>`).join("")
+      : "";
+    document.getElementById("d-tags").textContent = (n.tags || []).join("  ");
+    document.getElementById("d-path").textContent = n.id;
+    const mem = document.getElementById("d-mem");
+    if (n.mem_id && memTpl) {
+      mem.href = memTpl.replace("{id}", n.mem_id);
+      mem.style.display = "inline-block";
+    } else {
+      mem.style.display = "none";
+    }
+    const dist = 120;
+    const r = Math.hypot(n.x, n.y, n.z) || 1;
+    Graph.cameraPosition(
+      { x: n.x * (1 + dist / r), y: n.y * (1 + dist / r), z: n.z * (1 + dist / r) },
+      n, 900);
+  }
+
+  // Legend with click-to-toggle category visibility.
+  const legend = document.getElementById("legend");
+  cats.forEach(c => {
+    const row = document.createElement("div");
+    row.className = "row";
+    row.innerHTML = `<span class="dot" style="background:${colorOf[c]}"></span><span>${c}</span>`;
+    row.onclick = () => {
+      if (hidden.has(c)) hidden.delete(c); else hidden.add(c);
+      row.classList.toggle("off");
+      Graph.nodeColor(Graph.nodeColor());          // force node repaint
+      Graph.linkVisibility(l =>
+        !hidden.has(catOf(l.source)) && !hidden.has(catOf(l.target)));
+    };
+    legend.appendChild(row);
+  });
+
+  // Search: focus the first title match.
+  const search = document.getElementById("search");
+  search.addEventListener("keydown", e => {
+    if (e.key !== "Enter") return;
+    const q = search.value.trim().toLowerCase();
+    if (!q) return;
+    const hit = nodes.find(n => n.title.toLowerCase().includes(q));
+    if (hit) focusNode(hit);
+  });
+})();
+</script>
+</body>
+</html>
