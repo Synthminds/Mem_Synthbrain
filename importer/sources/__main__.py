@@ -22,7 +22,7 @@ from pathlib import Path
 
 from ..mem_client import DryRunMemClient, MemClient
 from .base import Source
-from .cursor import load_cursor, save_cursor
+from .cursor import load_cursor, resume_floor, save_cursor
 from .registry import (
     CADENCES,
     DEFAULT_REGISTRY,
@@ -162,6 +162,9 @@ def _cmd_run(args: argparse.Namespace) -> int:
 
     imported = set(known_ids)
     prior_last_seen = cursor.get("last_seen")
+    # Until this run proves a complete timestamp group, the saved watermark may
+    # not move past this run's start (see `resume_floor`).
+    floor = resume_floor(prior_last_seen, since)
 
     def _persist(pn: object) -> None:
         note = getattr(pn, "note", None)
@@ -171,7 +174,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
             if fid:
                 imported.add(str(fid))
         entry.cursor_path.parent.mkdir(parents=True, exist_ok=True)
-        save_cursor(entry.cursor_path, prior_last_seen, imported)
+        save_cursor(entry.cursor_path, floor, imported)
 
     # --emit-plan records ops for the agent session to execute later, so (like
     # dry-run) it must NOT advance the cursor here — the agent advances it after
@@ -183,7 +186,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
         enrich=args.enrich, on_item_done=on_done)
 
     if persist:
-        new_last_seen = results.get("safe_last_seen") or prior_last_seen
+        safe = results.get("safe_last_seen")
+        new_last_seen = safe if safe is not None else floor
         entry.cursor_path.parent.mkdir(parents=True, exist_ok=True)
         save_cursor(entry.cursor_path, new_last_seen, imported)
 

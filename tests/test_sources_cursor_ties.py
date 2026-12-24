@@ -12,7 +12,7 @@ from collections import Counter
 from pathlib import Path
 
 from importer.mem_client import DryRunMemClient, MemResult
-from importer.sources.cursor import frontier, load_cursor, save_cursor
+from importer.sources.cursor import frontier, load_cursor, resume_floor, save_cursor
 from importer.sources.runner import run_source
 from tests.test_sources_runner import _StubSource, _item
 
@@ -32,7 +32,7 @@ def _cli_run(src, mem, cursor_path: Path, *, limit: int = 0) -> list[str]:
     since = cursor.get("last_seen")
     known = set(cursor.get("imported_ids", []))
     imported = set(known)
-    prior = cursor.get("last_seen")
+    prior = resume_floor(cursor.get("last_seen"), since)
     written: list[str] = []
 
     def _persist(pn) -> None:
@@ -43,7 +43,8 @@ def _cli_run(src, mem, cursor_path: Path, *, limit: int = 0) -> list[str]:
 
     _, results = run_source(src, mem, since=since, known_ids=known, limit=limit,
                             on_item_done=_persist)
-    save_cursor(cursor_path, results.get("safe_last_seen") or prior, imported)
+    safe = results.get("safe_last_seen")
+    save_cursor(cursor_path, safe if safe is not None else prior, imported)
     return written
 
 

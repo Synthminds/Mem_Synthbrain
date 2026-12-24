@@ -48,6 +48,23 @@ def save_cursor(path: Path, last_seen: str | None, imported_ids: Iterable[str]) 
     os.replace(tmp, path)
 
 
+def resume_floor(prior_last_seen: str | None, since: str | None) -> str | None:
+    """The latest watermark a run may save before it proves a complete group.
+
+    It is the earlier of the saved watermark and this run's start, where None
+    (no lower bound) is earliest. An ordinary run starts at the saved
+    watermark, so its floor is that watermark, unchanged. A backfill
+    (``since=None``) or an earlier ``--since`` widens the window: saving the
+    old, later watermark there would hide every pending item between the start
+    and that watermark from all ordinary retries (SAN-63 H1). With a floor of
+    None, the next ordinary run pulls from the start again and skips the
+    imported ids, so each pending item is written once.
+    """
+    if prior_last_seen is None or since is None:
+        return None
+    return min(prior_last_seen, since)
+
+
 def frontier(
     items: Sequence[_T],
     resolved: set[str],

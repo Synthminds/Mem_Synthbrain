@@ -35,7 +35,7 @@ from .notes import Note
 from .ontology import Classification, classify
 from .planner import ImportPlan, PlannedNote
 from .sources.base import SourceError, SourceItem
-from .sources.cursor import load_cursor, save_cursor
+from .sources.cursor import load_cursor, resume_floor, save_cursor
 from .sources.runner import run_source
 from .tags import slugify
 
@@ -507,12 +507,15 @@ def main(argv: list[str] | None = None) -> int:
     # the overlap is safe. Dry-run persists nothing.
     imported = set(known_ids)
     prior_last_seen = cursor.get("last_seen")
+    # An earlier --since widens the window: never save a watermark past this
+    # run's start until a complete group is proven (see `resume_floor`).
+    floor = resume_floor(prior_last_seen, since)
 
     def _persist(pn: PlannedNote) -> None:
         fid = pn.note.frontmatter.get("fieldy_id")
         if fid:
             imported.add(str(fid))
-        save_cursor(args.cursor, prior_last_seen, imported)
+        save_cursor(args.cursor, floor, imported)
 
     on_done = None if args.dry_run else _persist
     try:
@@ -530,8 +533,9 @@ def main(argv: list[str] | None = None) -> int:
         return 4
 
     if not args.dry_run:
-        # Frontier may be None (nothing resolved yet) — keep the prior mark.
-        new_last_seen = results.get("safe_last_seen") or prior_last_seen
+        # Frontier may be None (no complete group yet) — keep the floor.
+        safe = results.get("safe_last_seen")
+        new_last_seen = safe if safe is not None else floor
         save_cursor(args.cursor, new_last_seen, imported)
 
     print("=== Fieldy -> Mem • DRY RUN — no writes ===" if args.dry_run
