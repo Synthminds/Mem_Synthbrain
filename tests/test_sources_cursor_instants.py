@@ -14,7 +14,7 @@ import calendar
 import re
 from collections import Counter
 from datetime import datetime
-from decimal import Decimal
+from fractions import Fraction
 from pathlib import Path
 
 import importer.fieldy as fieldy_mod
@@ -47,12 +47,13 @@ _REF = re.compile(r"(\d{4})-(\d{2})-(\d{2})(?:T(\d{2}):(\d{2}):(\d{2})(?:\.(\d+)
                   r"(Z|[+-]\d{2}:\d{2})?$")
 
 
-def _instant(value: str) -> Decimal:
+def _instant(value: str) -> Fraction:
     """The fakes' own exact clock, independent of the code under test.
 
-    Seconds since 1970 as a Decimal, from a plain pattern and calendar.timegm,
-    so every fractional digit counts (round 3 H1: the old fake used the same
-    six-digit datetime parser as the code under test).
+    Seconds since 1970 as an exact Fraction, from a plain pattern and
+    calendar.timegm, so every fractional digit counts (round 3 H1: the old fake
+    used the same six-digit datetime parser as the code under test; round 4 L2:
+    a Decimal sum rounded to 28 digits and made 10**-19 s apart equal).
     """
     m = _REF.match(value or "")
     if m is None:
@@ -63,7 +64,7 @@ def _instant(value: str) -> Decimal:
     if tz and tz != "Z":
         sign = 1 if tz[0] == "+" else -1
         secs -= sign * (int(tz[1:3]) * 3600 + int(tz[4:6]) * 60)
-    return Decimal(secs) + (Decimal("0." + frac) if frac else Decimal(0))
+    return Fraction(secs) + (Fraction(int(frac), 10 ** len(frac)) if frac else 0)
 
 
 class _TimeAwareFake:

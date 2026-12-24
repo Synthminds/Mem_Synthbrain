@@ -20,7 +20,8 @@ import json
 import os
 import re
 from collections.abc import Callable, Iterable, Sequence
-from datetime import datetime, timedelta
+from calendar import monthrange
+from datetime import date, datetime, timedelta
 from fractions import Fraction
 from itertools import groupby
 from pathlib import Path
@@ -34,10 +35,24 @@ _SECOND = timedelta(seconds=1)
 # not including, 10000-01-01T00:00:00Z.
 _FIRST_SECOND = (datetime.min - _EPOCH) // _SECOND
 _END_SECOND = (datetime.max - _EPOCH) // _SECOND + 1
-_FRACTION = re.compile(r"[.,](\d+)")
-# A fraction is allowed only right after the seconds of the time of day: the
-# seconds follow the date-time separator, never an offset's + or -.
-_SECONDS_FIELD = re.compile(r"[^+\-\d](?:\d{2}:\d{2}:\d{2}|\d{6})$")
+_EPOCH_DAY = date(1970, 1, 1).toordinal()
+# The whole accepted grammar, matched against the original text before any
+# field is normalized (SAN-63 round 4 M4). Date YYYY-MM-DD or YYYYMMDD; then
+# optionally a T, t or space, hours, minutes and seconds in the extended
+# (HH:MM:SS) or basic (HHMMSS) form, a fraction only after the seconds, and an
+# offset (Z, z, +HH, +HH:MM, +HH:MM:SS or the basic +HHMM, +HHMMSS) only after
+# a time. ASCII digits only. Week dates, ordinal dates and other separators
+# are refused.
+_INSTANT = re.compile(
+    r"(?P<year>[0-9]{4})(?P<dsep>-?)(?P<month>[0-9]{2})(?P=dsep)(?P<day>[0-9]{2})"
+    r"(?:[Tt ](?P<hour>[0-9]{2})"
+    r"(?:(?P<tsep>:?)(?P<minute>[0-9]{2})"
+    r"(?:(?P=tsep)(?P<second>[0-9]{2})(?:[.,](?P<fraction>[0-9]+))?)?)?"
+    r"(?:(?P<zulu>[Zz])|(?P<sign>[+-])(?P<ohour>[0-9]{2})"
+    r"(?:(?P<osep>:?)(?P<ominute>[0-9]{2})(?:(?P=osep)(?P<osecond>[0-9]{2}))?)?)?"
+    r")?",
+    re.ASCII,
+)
 
 
 def load_cursor(path: Path) -> dict:
@@ -71,8 +86,13 @@ def parse_instant(value: str) -> Fraction:
     ``datetime`` keeps only six digits, which made distinct stamps equal and
     hid pending items (SAN-63 round 3 H1).
 
-    Accepts a trailing ``Z``, an offset, fractional seconds or a bare date. A
-    value without an offset is read as UTC. These raise: impossible dates
+    Accepts only the grammar in ``_INSTANT``, checked on the original text
+    before any field is normalized: a bare date, or a date and time with
+    fractional seconds and a trailing ``Z`` or an offset. A value without an
+    offset is read as UTC; ``24:00:00`` is the next midnight. These raise: a
+    separator other than T, t or space (``2026-01-01X00:00:03Z``), hour 24
+    with any later minute, second or nonzero fraction
+    (``2026-01-01T24:00:00.123Z``) (SAN-63 round 4 M4), impossible dates
     (February 30), a fraction anywhere but on the seconds, and an instant
     outside 0001-01-01T00:00:00Z to 9999-12-31T23:59:59.9...Z in UTC (round 3
     L1). Bounds and watermarks are compared by instant, never as strings:
@@ -82,22 +102,29 @@ def parse_instant(value: str) -> Fraction:
     """
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"not an ISO-8601 timestamp: {value!r}")
-    text = value.strip()
-    if text[-1] in "Zz":
-        text = text[:-1] + "+00:00"
-    digits = ""
-    found = list(_FRACTION.finditer(text))
-    if found:
-        head = text[: found[0].start()]
-        if len(found) > 1 or not _SECONDS_FIELD.search(head):
-            raise ValueError(f"a fraction must follow the seconds: {value!r}")
-        digits = found[0].group(1)
-        text = head + text[found[0].end():]
-    stamp = datetime.fromisoformat(text)
-    offset = stamp.utcoffset() or timedelta(0)
-    if stamp.microsecond or offset % _SECOND:
-        raise ValueError(f"unsupported fractional form: {value!r}")
-    whole = (stamp.replace(tzinfo=None) - _EPOCH) // _SECOND - offset // _SECOND
+    m = _INSTANT.fullmatch(value.strip())
+    if m is None:
+        raise ValueError(f"not a supported ISO-8601 timestamp: {value!r}")
+    year, month, day = int(m["year"]), int(m["month"]), int(m["day"])
+    if not (1 <= year and 1 <= month <= 12 and 1 <= day <= monthrange(year, month)[1]):
+        raise ValueError(f"impossible date: {value!r}")
+    hour, minute, second = (int(m[k] or 0) for k in ("hour", "minute", "second"))
+    digits = m["fraction"] or ""
+    if hour == 24:
+        # ISO 8601 end of day: 24:00:00 is the next midnight; any later
+        # minute, second or nonzero fraction is not a time of day.
+        if minute or second or digits.strip("0"):
+            raise ValueError(f"hour 24 allows only 24:00:00: {value!r}")
+    elif hour > 23 or minute > 59 or second > 59:
+        raise ValueError(f"impossible time of day: {value!r}")
+    offset = 0
+    if m["sign"]:
+        oh, om, os_ = (int(m[k] or 0) for k in ("ohour", "ominute", "osecond"))
+        if oh > 23 or om > 59 or os_ > 59:
+            raise ValueError(f"impossible offset: {value!r}")
+        offset = (oh * 3600 + om * 60 + os_) * (1 if m["sign"] == "+" else -1)
+    days = date(year, month, day).toordinal() - _EPOCH_DAY
+    whole = days * 86400 + hour * 3600 + minute * 60 + second - offset
     instant = Fraction(whole)
     if digits:
         instant += Fraction(int(digits), 10 ** len(digits))

@@ -48,7 +48,8 @@ OUT_OF_RANGE = ("0001-01-01T00:00:00+01:00", "9999-12-31T23:00:00-05:00")
 def test_parse_instant_agrees_with_an_independent_clock():
     stamps = [_at("123456100"), _at("123456900"), _at("1234569"), _at("123457"),
               _at("123457000"), _at("5"), _at("500000000"), _at("4999999999"),
-              DAY + "Z", "2026-01-01T01:00:00.5+01:00", "2025-12-31T19:00:00.123456900-05:00"]
+              DAY + "Z", "2026-01-01T01:00:00.5+01:00", "2025-12-31T19:00:00.123456900-05:00",
+              _at("1234567890123456781"), _at("1234567890123456782")]  # round 4 L2
     for a, b in combinations(stamps, 2):
         want = (_instant(a) > _instant(b)) - (_instant(a) < _instant(b))
         got = (parse_instant(a) > parse_instant(b)) - (parse_instant(a) < parse_instant(b))
