@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 import os
 from collections.abc import Callable, Iterable, Sequence
+from itertools import groupby
 from pathlib import Path
 from typing import TypeVar
 
@@ -57,15 +58,18 @@ def frontier(
     """Safe resume watermark: the latest timestamp with every item at or before
     it resolved.
 
-    Walk items in time order and advance only past RESOLVED ones (written this
-    run, already imported, or intentionally pruned). Stop at the first
-    unresolved item so the next run's `since` pulls it again — advancing past an
-    unresolved item would silently drop it forever.
+    Walk items in time order, one timestamp GROUP at a time, and advance only
+    past a group whose items are all RESOLVED (written this run, already
+    imported, or intentionally pruned). Stop at the first group with an
+    unresolved item so the next run's `since` pulls it again. Sources filter
+    with `timestamp > since`, so advancing to a timestamp that still has an
+    unresolved item (for example a tie where only the first item was written)
+    would silently drop that item forever.
     """
     mark: str | None = None
-    for it in sorted(items, key=ts):
-        if key(it) in resolved:
-            mark = ts(it)
+    for stamp, group in groupby(sorted(items, key=ts), key=ts):
+        if all(key(it) in resolved for it in group):
+            mark = stamp
         else:
             break
     return mark
