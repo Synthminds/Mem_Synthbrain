@@ -31,8 +31,8 @@ from pathlib import Path
 
 from ..notes import Note
 from ..ontology import classify
-from .base import SourceItem
-from .cursor import instant_key, is_after
+from .base import InvalidTimestampError, SourceItem
+from .cursor import instant_key, is_after, parse_instant
 
 DEFAULT_COLLECTION = "Reference/Drive"
 MANIFEST_NAME = "manifest.json"
@@ -56,7 +56,19 @@ class GDriveSource:
         return [f for f in files if f.get("id") and f.get("modified_time")]
 
     def iter_items(self, since: str | None = None) -> Iterator[SourceItem]:
-        for f in sorted(self._manifest(), key=lambda x: instant_key(x["modified_time"])):
+        files = self._manifest()
+        # Check every row's time before any row is filtered, ordered or
+        # written. A row whose time cannot be placed might come before any
+        # other, so the whole pull fails and the cursor stays as it was
+        # (SAN-63 round 3 M1).
+        for f in files:
+            try:
+                parse_instant(f["modified_time"])
+            except ValueError as exc:
+                raise InvalidTimestampError(
+                    f"Drive file {f['id']!r} has an invalid modified_time "
+                    f"{f['modified_time']!r} ({exc})") from exc
+        for f in sorted(files, key=lambda x: instant_key(x["modified_time"])):
             if is_after(f["modified_time"], since):
                 yield SourceItem(
                     id=str(f["id"]),

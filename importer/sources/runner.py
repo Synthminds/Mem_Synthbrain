@@ -22,7 +22,7 @@ from collections.abc import Callable
 from typing import Any
 
 from ..planner import ImportPlan, PlannedNote, execute_plan
-from .base import Source, SourceError, SourceItem
+from .base import InvalidTimestampError, Source, SourceError, SourceItem
 from .cursor import frontier
 
 log = logging.getLogger("importer.sources.runner")
@@ -73,14 +73,25 @@ def run_source(
     # 1. Pull — keep whatever arrived before an error; the rest resumes next run.
     items: list[SourceItem] = []
     pull_error: str | None = None
+    invalid_timestamp: str | None = None
     try:
         for it in source.iter_items(since=since):
             items.append(it)
+    except InvalidTimestampError as exc:
+        # A row that cannot be placed in time may come before any pulled row,
+        # so writing those rows or advancing past them could skip it. The
+        # whole pull fails: nothing is planned or written (SAN-63 round 3 M1).
+        pull_error = invalid_timestamp = str(exc) or type(exc).__name__
+        log.error("pull from %s stopped: %s; nothing from this pull is written",
+                  source.name, exc)
     except SourceError as exc:
         pull_error = str(exc) or type(exc).__name__
         log.warning("pull from %s interrupted after %d items (%s); continuing "
                     "with what we have — the rest resumes next run",
                     source.name, len(items), exc)
+    pulled = len(items)
+    if invalid_timestamp is not None:
+        items = []
 
     # 2. Enrich — fill deferred bodies; an enrich failure defers that item (it is
     #    NOT marked imported, so the next run retries it) but stays in `items` so
@@ -118,8 +129,9 @@ def run_source(
     results["deferred"] = len(deferred)
     # Callers use these to tell a refused first request (nothing pulled) from
     # an empty window: the first must not move the cursor.
-    results["pulled"] = len(items)
+    results["pulled"] = pulled
     results["pull_error"] = pull_error
+    results["invalid_timestamp"] = invalid_timestamp
 
     # 5. Safe resume watermark. Resolved = written this run, already imported, or
     #    intentionally pruned. Advancing past an unresolved item would drop it.

@@ -47,6 +47,15 @@ class SourceError(RuntimeError):
     """
 
 
+class InvalidTimestampError(SourceError):
+    """A source row whose timestamp is not a valid ISO-8601 instant.
+
+    The runner fails the whole pull on it: the row cannot be placed in time,
+    so writing other rows or advancing past them could skip it (SAN-63
+    round 3 M1).
+    """
+
+
 @runtime_checkable
 class Source(Protocol):
     """What the runner requires of a connector.

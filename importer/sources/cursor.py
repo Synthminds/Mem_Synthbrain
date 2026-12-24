@@ -18,13 +18,26 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from collections.abc import Callable, Iterable, Sequence
-from datetime import UTC, datetime
+from datetime import datetime, timedelta
+from fractions import Fraction
 from itertools import groupby
 from pathlib import Path
 from typing import TypeVar
 
 _T = TypeVar("_T")
+
+_EPOCH = datetime(1970, 1, 1)
+_SECOND = timedelta(seconds=1)
+# The UTC instants a datetime can name: from 0001-01-01T00:00:00Z up to, but
+# not including, 10000-01-01T00:00:00Z.
+_FIRST_SECOND = (datetime.min - _EPOCH) // _SECOND
+_END_SECOND = (datetime.max - _EPOCH) // _SECOND + 1
+_FRACTION = re.compile(r"[.,](\d+)")
+# A fraction is allowed only right after the seconds of the time of day: the
+# seconds follow the date-time separator, never an offset's + or -.
+_SECONDS_FIELD = re.compile(r"[^+\-\d](?:\d{2}:\d{2}:\d{2}|\d{6})$")
 
 
 def load_cursor(path: Path) -> dict:
@@ -49,12 +62,20 @@ def save_cursor(path: Path, last_seen: str | None, imported_ids: Iterable[str]) 
     os.replace(tmp, path)
 
 
-def parse_instant(value: str) -> datetime:
-    """Parse an ISO-8601 timestamp to an aware UTC instant; raise ValueError.
+def parse_instant(value: str) -> Fraction:
+    """Parse an ISO-8601 timestamp to an exact UTC instant; raise ValueError.
+
+    The instant is the number of seconds since 1970-01-01T00:00:00Z as a
+    Fraction, so every fractional digit counts: ``.123456100Z`` and
+    ``.123456900Z`` are two instants, and ``.5Z`` and ``.500Z`` are one.
+    ``datetime`` keeps only six digits, which made distinct stamps equal and
+    hid pending items (SAN-63 round 3 H1).
 
     Accepts a trailing ``Z``, an offset, fractional seconds or a bare date. A
-    value without an offset is read as UTC. Impossible dates (February 30)
-    raise. Bounds and watermarks are compared by instant, never as strings:
+    value without an offset is read as UTC. These raise: impossible dates
+    (February 30), a fraction anywhere but on the seconds, and an instant
+    outside 0001-01-01T00:00:00Z to 9999-12-31T23:59:59.9...Z in UTC (round 3
+    L1). Bounds and watermarks are compared by instant, never as strings:
     ``"...00.900Z"`` sorts before ``"...00Z"`` as text but is the later
     instant, and ``+01:00`` and ``Z`` spellings of one instant differ as text
     (SAN-63 re-review H1).
@@ -64,10 +85,44 @@ def parse_instant(value: str) -> datetime:
     text = value.strip()
     if text[-1] in "Zz":
         text = text[:-1] + "+00:00"
+    digits = ""
+    found = list(_FRACTION.finditer(text))
+    if found:
+        head = text[: found[0].start()]
+        if len(found) > 1 or not _SECONDS_FIELD.search(head):
+            raise ValueError(f"a fraction must follow the seconds: {value!r}")
+        digits = found[0].group(1)
+        text = head + text[found[0].end():]
     stamp = datetime.fromisoformat(text)
-    if stamp.tzinfo is None:
-        stamp = stamp.replace(tzinfo=UTC)
-    return stamp.astimezone(UTC)
+    offset = stamp.utcoffset() or timedelta(0)
+    if stamp.microsecond or offset % _SECOND:
+        raise ValueError(f"unsupported fractional form: {value!r}")
+    whole = (stamp.replace(tzinfo=None) - _EPOCH) // _SECOND - offset // _SECOND
+    instant = Fraction(whole)
+    if digits:
+        instant += Fraction(int(digits), 10 ** len(digits))
+    if not _FIRST_SECOND <= instant < _END_SECOND:
+        raise ValueError(f"outside the UTC range of timestamps: {value!r}")
+    return instant
+
+
+def first_invalid_bound(
+    bounds: Iterable[tuple[str, object]],
+) -> tuple[str, object] | None:
+    """The first (name, value) pair whose value is set but is not a valid instant.
+
+    Commands check every bound a run uses before any request or write: an
+    explicit --since (an empty one too) and the saved watermark that sets the
+    run's floor (SAN-63 round 3 M3).
+    """
+    for where, value in bounds:
+        if value is None:
+            continue
+        try:
+            parse_instant(value)  # type: ignore[arg-type]
+        except ValueError:
+            return where, value
+    return None
 
 
 def instant_key(value: str) -> tuple:

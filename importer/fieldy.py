@@ -34,8 +34,9 @@ from .mem_client import DryRunMemClient, MemClient
 from .notes import Note
 from .ontology import Classification, classify
 from .planner import ImportPlan, PlannedNote
-from .sources.base import SourceError, SourceItem
+from .sources.base import InvalidTimestampError, SourceError, SourceItem
 from .sources.cursor import (
+    first_invalid_bound,
     instant_key,
     is_after,
     load_cursor,
@@ -82,6 +83,20 @@ class FieldyClient(Protocol):
     ) -> Iterator[FieldyConversation]: ...
 
 
+def _check_started_at(cid: str, started_at: str) -> None:
+    """Raise InvalidTimestampError unless `started_at` is a valid instant.
+
+    A conversation's start time orders the resume frontier, so one that cannot
+    be placed fails the whole pull (SAN-63 round 3 M1).
+    """
+    try:
+        parse_instant(started_at)
+    except ValueError as exc:
+        raise InvalidTimestampError(
+            f"Fieldy conversation {cid!r} has an invalid start time "
+            f"{started_at!r} ({exc})") from exc
+
+
 @dataclass
 class FakeFieldyClient:
     """In-memory client for tests and dry-run demos — no network."""
@@ -91,6 +106,8 @@ class FakeFieldyClient:
     def iter_conversations(
         self, since: str | None = None
     ) -> Iterator[FieldyConversation]:
+        for conv in self.conversations:
+            _check_started_at(conv.id, conv.started_at)
         for conv in sorted(self.conversations, key=lambda c: instant_key(c.started_at)):
             if is_after(conv.started_at, since):
                 yield conv
@@ -236,7 +253,9 @@ class LiveFieldyClient:
                 params["cursor"] = cursor
             data = self._get("/conversations", params)
             for raw in data.get("items", []):
-                yield self._to_conversation(raw)
+                conv = self._to_conversation(raw)
+                _check_started_at(conv.id, conv.started_at)
+                yield conv
             cursor = data.get("nextCursor")
             if not cursor:
                 break
@@ -482,18 +501,21 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     cursor = load_cursor(args.cursor)
-    since = args.since or cursor.get("last_seen")
+    saved = cursor.get("last_seen")
+    # Only an omitted --since falls back to the saved cursor: an empty one is
+    # an invalid bound (SAN-63 round 3 M3).
+    since = args.since if args.since is not None else saved
     known_ids = set(cursor.get("imported_ids", []))
-    # Reject a bound that is not a real ISO-8601 instant before anything runs,
-    # so it is never sent, never saved, and the usable cursor stays as it was.
-    if since is not None:
-        try:
-            parse_instant(since)
-        except ValueError:
-            where = "--since" if args.since else f"the saved cursor {args.cursor}"
-            log.error("%s is not a valid ISO-8601 timestamp (%r); nothing was run "
-                      "and the cursor is unchanged.", where, since)
-            return 2
+    # Reject any bound this run uses that is not a real ISO-8601 instant
+    # before anything runs: the --since and the saved cursor, which also sets
+    # this run's floor. A bad bound is never sent or saved, and the cursor
+    # bytes stay as they were.
+    bad = first_invalid_bound([("--since", args.since),
+                               (f"the saved cursor {args.cursor}", saved)])
+    if bad is not None:
+        log.error("%s is not a valid ISO-8601 timestamp (%r); nothing was run "
+                  "and the cursor is unchanged.", *bad)
+        return 2
 
     # Mem side: dry-run records intents; --commit is still gated by LiveMemClient.
     if args.dry_run:
@@ -510,10 +532,20 @@ def main(argv: list[str] | None = None) -> int:
     # otherwise fall back to an empty client so the command still runs.
     try:
         client: FieldyClient = LiveFieldyClient()
-        log.info("Fieldy: authenticated as %s", client.whoami())
-    except RuntimeError as exc:
+    except RuntimeError as exc:  # no API key: there is nothing to pull
         log.warning("%s Using empty client (no conversations).", exc)
         client = FakeFieldyClient([])
+    else:
+        # A refused identity check is a refused pull, not "no conversations":
+        # stop before any request or write, so the cursor bytes stay as they
+        # were (SAN-63 round 3 M2).
+        try:
+            who = client.whoami()
+        except RuntimeError as exc:
+            log.error("Fieldy refused the identity check (%s); nothing was "
+                      "pulled and the cursor is unchanged.", exc)
+            return 4
+        log.info("Fieldy: authenticated as %s", who)
 
     # Resumability: persist imported ids after EVERY successful Mem write, so
     # an aborted backfill (Fieldy 401 window, ^C, container death) resumes
@@ -547,6 +579,13 @@ def main(argv: list[str] | None = None) -> int:
         return 130
     except FieldyAPIError as exc:
         log.error("Fieldy API error: %s", exc)
+        return 4
+
+    # A row with an invalid time fails the whole pull: nothing was written,
+    # so the cursor bytes stay as they were (SAN-63 round 3 M1).
+    if results.get("invalid_timestamp"):
+        log.error("%s; nothing was written and the cursor is unchanged. Fix "
+                  "the source row and run again.", results["invalid_timestamp"])
         return 4
 
     # The source refused the first request: nothing was pulled, so this run

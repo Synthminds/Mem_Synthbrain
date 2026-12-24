@@ -10,8 +10,11 @@ and offline: a time-aware fake client, a fake writer, temp cursor files.
 
 from __future__ import annotations
 
+import calendar
+import re
 from collections import Counter
-from datetime import UTC, datetime
+from datetime import datetime
+from decimal import Decimal
 from pathlib import Path
 
 import importer.fieldy as fieldy_mod
@@ -40,10 +43,27 @@ def _at(frac: str) -> str:
     return f"{DAY}.{frac}Z"
 
 
-def _instant(value: str) -> datetime:
-    """The fake's own parser (independent of the code under test)."""
-    stamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    return stamp if stamp.tzinfo else stamp.replace(tzinfo=UTC)
+_REF = re.compile(r"(\d{4})-(\d{2})-(\d{2})(?:T(\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?)?"
+                  r"(Z|[+-]\d{2}:\d{2})?$")
+
+
+def _instant(value: str) -> Decimal:
+    """The fakes' own exact clock, independent of the code under test.
+
+    Seconds since 1970 as a Decimal, from a plain pattern and calendar.timegm,
+    so every fractional digit counts (round 3 H1: the old fake used the same
+    six-digit datetime parser as the code under test).
+    """
+    m = _REF.match(value or "")
+    if m is None:
+        raise ValueError(value)
+    y, mo, d, h, mi, s, frac, tz = m.groups()
+    datetime(int(y), int(mo), int(d))  # raises for February 30
+    secs = calendar.timegm((int(y), int(mo), int(d), int(h or 0), int(mi or 0), int(s or 0)))
+    if tz and tz != "Z":
+        sign = 1 if tz[0] == "+" else -1
+        secs -= sign * (int(tz[1:3]) * 3600 + int(tz[4:6]) * 60)
+    return Decimal(secs) + (Decimal("0." + frac) if frac else Decimal(0))
 
 
 class _TimeAwareFake:
