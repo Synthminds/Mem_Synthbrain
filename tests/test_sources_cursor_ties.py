@@ -1,9 +1,10 @@
 """SAN-63: resume over tied timestamps must not skip a staged record.
 
 Offline and synthetic: in-memory stub source, DryRunMemClient, a temp cursor file.
-`_cli_run` mirrors the persist path of `importer/sources/__main__.py` `_cmd_run`
-(lines 143-188): load cursor -> since + known ids -> run_source with a per-write
-persist -> save `safe_last_seen or prior_last_seen`.
+`_cli_run` mirrors the persist path of `_cmd_run` in `importer/sources/__main__.py`:
+load cursor -> since + known ids -> floor = resume_floor(saved, since) ->
+run_source, saving the floor after each write -> save `safe_last_seen` when a
+timestamp group completed, else the floor.
 """
 
 from __future__ import annotations

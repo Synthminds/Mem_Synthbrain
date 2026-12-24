@@ -32,6 +32,7 @@ from pathlib import Path
 from ..notes import Note
 from ..ontology import classify
 from .base import SourceItem
+from .cursor import instant_key, is_after
 
 DEFAULT_COLLECTION = "Reference/Drive"
 MANIFEST_NAME = "manifest.json"
@@ -55,8 +56,8 @@ class GDriveSource:
         return [f for f in files if f.get("id") and f.get("modified_time")]
 
     def iter_items(self, since: str | None = None) -> Iterator[SourceItem]:
-        for f in sorted(self._manifest(), key=lambda x: x["modified_time"]):
-            if since is None or f["modified_time"] > since:
+        for f in sorted(self._manifest(), key=lambda x: instant_key(x["modified_time"])):
+            if is_after(f["modified_time"], since):
                 yield SourceItem(
                     id=str(f["id"]),
                     title=(f.get("name") or str(f["id"])).strip(),

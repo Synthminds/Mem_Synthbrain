@@ -35,7 +35,14 @@ from .notes import Note
 from .ontology import Classification, classify
 from .planner import ImportPlan, PlannedNote
 from .sources.base import SourceError, SourceItem
-from .sources.cursor import load_cursor, resume_floor, save_cursor
+from .sources.cursor import (
+    instant_key,
+    is_after,
+    load_cursor,
+    parse_instant,
+    resume_floor,
+    save_cursor,
+)
 from .sources.runner import run_source
 from .tags import slugify
 
@@ -84,8 +91,8 @@ class FakeFieldyClient:
     def iter_conversations(
         self, since: str | None = None
     ) -> Iterator[FieldyConversation]:
-        for conv in sorted(self.conversations, key=lambda c: c.started_at):
-            if since is None or conv.started_at > since:
+        for conv in sorted(self.conversations, key=lambda c: instant_key(c.started_at)):
+            if is_after(conv.started_at, since):
                 yield conv
 
 
@@ -477,6 +484,16 @@ def main(argv: list[str] | None = None) -> int:
     cursor = load_cursor(args.cursor)
     since = args.since or cursor.get("last_seen")
     known_ids = set(cursor.get("imported_ids", []))
+    # Reject a bound that is not a real ISO-8601 instant before anything runs,
+    # so it is never sent, never saved, and the usable cursor stays as it was.
+    if since is not None:
+        try:
+            parse_instant(since)
+        except ValueError:
+            where = "--since" if args.since else f"the saved cursor {args.cursor}"
+            log.error("%s is not a valid ISO-8601 timestamp (%r); nothing was run "
+                      "and the cursor is unchanged.", where, since)
+            return 2
 
     # Mem side: dry-run records intents; --commit is still gated by LiveMemClient.
     if args.dry_run:
@@ -530,6 +547,13 @@ def main(argv: list[str] | None = None) -> int:
         return 130
     except FieldyAPIError as exc:
         log.error("Fieldy API error: %s", exc)
+        return 4
+
+    # The source refused the first request: nothing was pulled, so this run
+    # proves nothing about the window. Keep the cursor as it was and fail.
+    if results.get("pull_error") is not None and not results.get("pulled"):
+        log.error("Fieldy rejected the first request (%s); the cursor is "
+                  "unchanged. Fix the bound and run again.", results["pull_error"])
         return 4
 
     if not args.dry_run:

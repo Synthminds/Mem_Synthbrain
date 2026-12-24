@@ -22,7 +22,7 @@ from pathlib import Path
 
 from ..mem_client import DryRunMemClient, MemClient
 from .base import Source
-from .cursor import load_cursor, resume_floor, save_cursor
+from .cursor import load_cursor, parse_instant, resume_floor, save_cursor
 from .registry import (
     CADENCES,
     DEFAULT_REGISTRY,
@@ -144,6 +144,16 @@ def _cmd_run(args: argparse.Namespace) -> int:
     # Backfill ignores the watermark (full history); live resumes from it.
     since = None if args.backfill else (args.since or cursor.get("last_seen"))
     known_ids = set(cursor.get("imported_ids", []))
+    # Reject a bound that is not a real ISO-8601 instant before anything runs,
+    # so it is never sent, never saved, and the usable cursor stays as it was.
+    if since is not None:
+        try:
+            parse_instant(since)
+        except ValueError:
+            where = "--since" if args.since else f"the saved cursor {entry.cursor_path}"
+            log.error("%s is not a valid ISO-8601 timestamp (%r); nothing was run "
+                      "and the cursor is unchanged.", where, since)
+            return 2
 
     recorder = None
     if args.emit_plan:
@@ -184,6 +194,13 @@ def _cmd_run(args: argparse.Namespace) -> int:
     plan, results = run_source(
         source, mem, since=since, known_ids=known_ids, limit=args.limit,
         enrich=args.enrich, on_item_done=on_done)
+
+    # The source refused the first request: nothing was pulled, so this run
+    # proves nothing about the window. Keep the cursor as it was and fail.
+    if results.get("pull_error") is not None and not results.get("pulled"):
+        log.error("%s rejected the first request (%s); the cursor is unchanged. "
+                  "Fix the bound and run again.", entry.id, results["pull_error"])
+        return 4
 
     if persist:
         safe = results.get("safe_last_seen")

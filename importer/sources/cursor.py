@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 import os
 from collections.abc import Callable, Iterable, Sequence
+from datetime import UTC, datetime
 from itertools import groupby
 from pathlib import Path
 from typing import TypeVar
@@ -48,6 +49,49 @@ def save_cursor(path: Path, last_seen: str | None, imported_ids: Iterable[str]) 
     os.replace(tmp, path)
 
 
+def parse_instant(value: str) -> datetime:
+    """Parse an ISO-8601 timestamp to an aware UTC instant; raise ValueError.
+
+    Accepts a trailing ``Z``, an offset, fractional seconds or a bare date. A
+    value without an offset is read as UTC. Impossible dates (February 30)
+    raise. Bounds and watermarks are compared by instant, never as strings:
+    ``"...00.900Z"`` sorts before ``"...00Z"`` as text but is the later
+    instant, and ``+01:00`` and ``Z`` spellings of one instant differ as text
+    (SAN-63 re-review H1).
+    """
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"not an ISO-8601 timestamp: {value!r}")
+    text = value.strip()
+    if text[-1] in "Zz":
+        text = text[:-1] + "+00:00"
+    stamp = datetime.fromisoformat(text)
+    if stamp.tzinfo is None:
+        stamp = stamp.replace(tzinfo=UTC)
+    return stamp.astimezone(UTC)
+
+
+def instant_key(value: str) -> tuple:
+    """Sort/group key: the instant when ``value`` parses, else the raw text after
+    every parsed value (the old string order for sources without ISO stamps)."""
+    try:
+        return (0, parse_instant(value))
+    except ValueError:
+        return (1, value)
+
+
+def is_after(stamp: str, since: str | None) -> bool:
+    """True when ``stamp`` is strictly after ``since`` (None: no lower bound).
+
+    Compared by instant when both parse, else as strings, as sources did before.
+    """
+    if since is None:
+        return True
+    try:
+        return parse_instant(stamp) > parse_instant(since)
+    except ValueError:
+        return stamp > since
+
+
 def resume_floor(prior_last_seen: str | None, since: str | None) -> str | None:
     """The latest watermark a run may save before it proves a complete group.
 
@@ -59,10 +103,21 @@ def resume_floor(prior_last_seen: str | None, since: str | None) -> str | None:
     and that watermark from all ordinary retries (SAN-63 H1). With a floor of
     None, the next ordinary run pulls from the start again and skips the
     imported ids, so each pending item is written once.
+
+    The two are compared by instant, not as strings. When both name the same
+    instant the saved spelling is kept. Values that are not ISO-8601 instants
+    keep the old string order; the commands reject such a --since or saved
+    watermark before they run.
     """
     if prior_last_seen is None or since is None:
         return None
-    return min(prior_last_seen, since)
+    if prior_last_seen == since:
+        return prior_last_seen
+    try:
+        earlier = parse_instant(prior_last_seen) <= parse_instant(since)
+    except ValueError:
+        return min(prior_last_seen, since)
+    return prior_last_seen if earlier else since
 
 
 def frontier(
@@ -78,15 +133,19 @@ def frontier(
     Walk items in time order, one timestamp GROUP at a time, and advance only
     past a group whose items are all RESOLVED (written this run, already
     imported, or intentionally pruned). Stop at the first group with an
-    unresolved item so the next run's `since` pulls it again. Sources filter
+    unresolved item so the next run's `since` pulls it again. Items are
+    ordered and grouped by instant (`instant_key`), so two spellings of one
+    instant form one group. Sources filter
     with `timestamp > since`, so advancing to a timestamp that still has an
     unresolved item (for example a tie where only the first item was written)
     would silently drop that item forever.
     """
     mark: str | None = None
-    for stamp, group in groupby(sorted(items, key=ts), key=ts):
-        if all(key(it) in resolved for it in group):
-            mark = stamp
+    ordered = sorted(items, key=lambda it: instant_key(ts(it)))
+    for _, group in groupby(ordered, key=lambda it: instant_key(ts(it))):
+        members = list(group)
+        if all(key(it) in resolved for it in members):
+            mark = ts(members[0])
         else:
             break
     return mark

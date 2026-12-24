@@ -72,10 +72,12 @@ def run_source(
 
     # 1. Pull — keep whatever arrived before an error; the rest resumes next run.
     items: list[SourceItem] = []
+    pull_error: str | None = None
     try:
         for it in source.iter_items(since=since):
             items.append(it)
     except SourceError as exc:
+        pull_error = str(exc) or type(exc).__name__
         log.warning("pull from %s interrupted after %d items (%s); continuing "
                     "with what we have — the rest resumes next run",
                     source.name, len(items), exc)
@@ -114,6 +116,10 @@ def run_source(
 
     results: dict[str, Any] = dict(execute_plan(plan, mem, on_note_done=_record))
     results["deferred"] = len(deferred)
+    # Callers use these to tell a refused first request (nothing pulled) from
+    # an empty window: the first must not move the cursor.
+    results["pulled"] = len(items)
+    results["pull_error"] = pull_error
 
     # 5. Safe resume watermark. Resolved = written this run, already imported, or
     #    intentionally pruned. Advancing past an unresolved item would drop it.
