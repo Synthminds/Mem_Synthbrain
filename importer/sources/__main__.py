@@ -22,7 +22,7 @@ from pathlib import Path
 
 from ..mem_client import DryRunMemClient, MemClient
 from .base import Source
-from .cursor import load_cursor, save_cursor
+from .cursor import first_invalid_bound, load_cursor, resume_floor, save_cursor
 from .registry import (
     CADENCES,
     DEFAULT_REGISTRY,
@@ -141,9 +141,24 @@ def _cmd_run(args: argparse.Namespace) -> int:
         return 2
 
     cursor = load_cursor(entry.cursor_path)
+    saved = cursor.get("last_seen")
     # Backfill ignores the watermark (full history); live resumes from it.
-    since = None if args.backfill else (args.since or cursor.get("last_seen"))
+    # Only an omitted --since falls back to the saved watermark: an empty one
+    # is an invalid bound (SAN-63 round 3 M3).
+    since = None if args.backfill else (args.since if args.since is not None else saved)
     known_ids = set(cursor.get("imported_ids", []))
+    # Reject any bound this run uses that is not a real ISO-8601 instant
+    # before anything runs: an explicit --since, and the saved watermark that
+    # sets a live run's floor. A backfill does not use the saved watermark,
+    # so it can still repair a bad one. A bad bound is never sent or saved.
+    bounds: list[tuple[str, object]] = [("--since", args.since)]
+    if not args.backfill:
+        bounds.append((f"the saved cursor {entry.cursor_path}", saved))
+    bad = first_invalid_bound(bounds)
+    if bad is not None:
+        log.error("%s is not a valid ISO-8601 timestamp (%r); nothing was run "
+                  "and the cursor is unchanged.", *bad)
+        return 2
 
     recorder = None
     if args.emit_plan:
@@ -162,6 +177,9 @@ def _cmd_run(args: argparse.Namespace) -> int:
 
     imported = set(known_ids)
     prior_last_seen = cursor.get("last_seen")
+    # Until this run proves a complete timestamp group, the saved watermark may
+    # not move past this run's start (see `resume_floor`).
+    floor = resume_floor(prior_last_seen, since)
 
     def _persist(pn: object) -> None:
         note = getattr(pn, "note", None)
@@ -171,7 +189,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
             if fid:
                 imported.add(str(fid))
         entry.cursor_path.parent.mkdir(parents=True, exist_ok=True)
-        save_cursor(entry.cursor_path, prior_last_seen, imported)
+        save_cursor(entry.cursor_path, floor, imported)
 
     # --emit-plan records ops for the agent session to execute later, so (like
     # dry-run) it must NOT advance the cursor here — the agent advances it after
@@ -182,8 +200,24 @@ def _cmd_run(args: argparse.Namespace) -> int:
         source, mem, since=since, known_ids=known_ids, limit=args.limit,
         enrich=args.enrich, on_item_done=on_done)
 
+    # A row with an invalid time fails the whole pull: nothing was written,
+    # so the cursor bytes stay as they were (SAN-63 round 3 M1).
+    if results.get("invalid_timestamp"):
+        log.error("%s: %s; nothing was written and the cursor is unchanged. "
+                  "Fix the source row and run again.", entry.id,
+                  results["invalid_timestamp"])
+        return 4
+
+    # The source refused the first request: nothing was pulled, so this run
+    # proves nothing about the window. Keep the cursor as it was and fail.
+    if results.get("pull_error") is not None and not results.get("pulled"):
+        log.error("%s rejected the first request (%s); the cursor is unchanged. "
+                  "Fix the bound and run again.", entry.id, results["pull_error"])
+        return 4
+
     if persist:
-        new_last_seen = results.get("safe_last_seen") or prior_last_seen
+        safe = results.get("safe_last_seen")
+        new_last_seen = safe if safe is not None else floor
         entry.cursor_path.parent.mkdir(parents=True, exist_ok=True)
         save_cursor(entry.cursor_path, new_last_seen, imported)
 

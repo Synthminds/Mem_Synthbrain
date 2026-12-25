@@ -34,8 +34,16 @@ from .mem_client import DryRunMemClient, MemClient
 from .notes import Note
 from .ontology import Classification, classify
 from .planner import ImportPlan, PlannedNote
-from .sources.base import SourceError, SourceItem
-from .sources.cursor import load_cursor, save_cursor
+from .sources.base import InvalidTimestampError, SourceError, SourceItem
+from .sources.cursor import (
+    first_invalid_bound,
+    instant_key,
+    is_after,
+    load_cursor,
+    parse_instant,
+    resume_floor,
+    save_cursor,
+)
 from .sources.runner import run_source
 from .tags import slugify
 
@@ -75,6 +83,20 @@ class FieldyClient(Protocol):
     ) -> Iterator[FieldyConversation]: ...
 
 
+def _check_started_at(cid: str, started_at: str) -> None:
+    """Raise InvalidTimestampError unless `started_at` is a valid instant.
+
+    A conversation's start time orders the resume frontier, so one that cannot
+    be placed fails the whole pull (SAN-63 round 3 M1).
+    """
+    try:
+        parse_instant(started_at)
+    except ValueError as exc:
+        raise InvalidTimestampError(
+            f"Fieldy conversation {cid!r} has an invalid start time "
+            f"{started_at!r} ({exc})") from exc
+
+
 @dataclass
 class FakeFieldyClient:
     """In-memory client for tests and dry-run demos — no network."""
@@ -84,8 +106,10 @@ class FakeFieldyClient:
     def iter_conversations(
         self, since: str | None = None
     ) -> Iterator[FieldyConversation]:
-        for conv in sorted(self.conversations, key=lambda c: c.started_at):
-            if since is None or conv.started_at > since:
+        for conv in self.conversations:
+            _check_started_at(conv.id, conv.started_at)
+        for conv in sorted(self.conversations, key=lambda c: instant_key(c.started_at)):
+            if is_after(conv.started_at, since):
                 yield conv
 
 
@@ -229,7 +253,9 @@ class LiveFieldyClient:
                 params["cursor"] = cursor
             data = self._get("/conversations", params)
             for raw in data.get("items", []):
-                yield self._to_conversation(raw)
+                conv = self._to_conversation(raw)
+                _check_started_at(conv.id, conv.started_at)
+                yield conv
             cursor = data.get("nextCursor")
             if not cursor:
                 break
@@ -475,8 +501,21 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     cursor = load_cursor(args.cursor)
-    since = args.since or cursor.get("last_seen")
+    saved = cursor.get("last_seen")
+    # Only an omitted --since falls back to the saved cursor: an empty one is
+    # an invalid bound (SAN-63 round 3 M3).
+    since = args.since if args.since is not None else saved
     known_ids = set(cursor.get("imported_ids", []))
+    # Reject any bound this run uses that is not a real ISO-8601 instant
+    # before anything runs: the --since and the saved cursor, which also sets
+    # this run's floor. A bad bound is never sent or saved, and the cursor
+    # bytes stay as they were.
+    bad = first_invalid_bound([("--since", args.since),
+                               (f"the saved cursor {args.cursor}", saved)])
+    if bad is not None:
+        log.error("%s is not a valid ISO-8601 timestamp (%r); nothing was run "
+                  "and the cursor is unchanged.", *bad)
+        return 2
 
     # Mem side: dry-run records intents; --commit is still gated by LiveMemClient.
     if args.dry_run:
@@ -493,10 +532,20 @@ def main(argv: list[str] | None = None) -> int:
     # otherwise fall back to an empty client so the command still runs.
     try:
         client: FieldyClient = LiveFieldyClient()
-        log.info("Fieldy: authenticated as %s", client.whoami())
-    except RuntimeError as exc:
+    except RuntimeError as exc:  # no API key: there is nothing to pull
         log.warning("%s Using empty client (no conversations).", exc)
         client = FakeFieldyClient([])
+    else:
+        # A refused identity check is a refused pull, not "no conversations":
+        # stop before any request or write, so the cursor bytes stay as they
+        # were (SAN-63 round 3 M2).
+        try:
+            who = client.whoami()
+        except RuntimeError as exc:
+            log.error("Fieldy refused the identity check (%s); nothing was "
+                      "pulled and the cursor is unchanged.", exc)
+            return 4
+        log.info("Fieldy: authenticated as %s", who)
 
     # Resumability: persist imported ids after EVERY successful Mem write, so
     # an aborted backfill (Fieldy 401 window, ^C, container death) resumes
@@ -507,12 +556,15 @@ def main(argv: list[str] | None = None) -> int:
     # the overlap is safe. Dry-run persists nothing.
     imported = set(known_ids)
     prior_last_seen = cursor.get("last_seen")
+    # An earlier --since widens the window: never save a watermark past this
+    # run's start until a complete group is proven (see `resume_floor`).
+    floor = resume_floor(prior_last_seen, since)
 
     def _persist(pn: PlannedNote) -> None:
         fid = pn.note.frontmatter.get("fieldy_id")
         if fid:
             imported.add(str(fid))
-        save_cursor(args.cursor, prior_last_seen, imported)
+        save_cursor(args.cursor, floor, imported)
 
     on_done = None if args.dry_run else _persist
     try:
@@ -529,9 +581,24 @@ def main(argv: list[str] | None = None) -> int:
         log.error("Fieldy API error: %s", exc)
         return 4
 
+    # A row with an invalid time fails the whole pull: nothing was written,
+    # so the cursor bytes stay as they were (SAN-63 round 3 M1).
+    if results.get("invalid_timestamp"):
+        log.error("%s; nothing was written and the cursor is unchanged. Fix "
+                  "the source row and run again.", results["invalid_timestamp"])
+        return 4
+
+    # The source refused the first request: nothing was pulled, so this run
+    # proves nothing about the window. Keep the cursor as it was and fail.
+    if results.get("pull_error") is not None and not results.get("pulled"):
+        log.error("Fieldy rejected the first request (%s); the cursor is "
+                  "unchanged. Fix the bound and run again.", results["pull_error"])
+        return 4
+
     if not args.dry_run:
-        # Frontier may be None (nothing resolved yet) — keep the prior mark.
-        new_last_seen = results.get("safe_last_seen") or prior_last_seen
+        # Frontier may be None (no complete group yet) — keep the floor.
+        safe = results.get("safe_last_seen")
+        new_last_seen = safe if safe is not None else floor
         save_cursor(args.cursor, new_last_seen, imported)
 
     print("=== Fieldy -> Mem • DRY RUN — no writes ===" if args.dry_run
